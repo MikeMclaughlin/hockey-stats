@@ -187,9 +187,45 @@
     }
   }
 
-  function cell(value, played) {
+  // Graded green box: t is 0..1 within the column's range. Higher is
+  // darker, and dark boxes switch to white text so the number stays readable.
+  function shadeStyle(t) {
+    if (t == null || !isFinite(t)) return "";
+    t = Math.max(0, Math.min(1, t));
+    var light = Math.round(93 - t * 68);
+    var sat = Math.round(38 + t * 22);
+    var ink = light < 52 ? "#fff" : "#10341f";
+    return " style='background:hsl(145," + sat + "%," + light + "%);color:" + ink + "'";
+  }
+
+  function scaleOf(values) {
+    var min = Infinity;
+    var max = -Infinity;
+    values.forEach(function (v) {
+      var n = Number(v);
+      if (!isFinite(n)) return;
+      if (n < min) min = n;
+      if (n > max) max = n;
+    });
+    if (!isFinite(min)) return null;
+    return { min: min, max: max };
+  }
+
+  // Columns with a single value get the middle shade.
+  function shadeFor(value, scale) {
+    var n = Number(value);
+    if (!scale || !isFinite(n)) return "";
+    if (scale.max === scale.min) return shadeStyle(0.5);
+    return shadeStyle((n - scale.min) / (scale.max - scale.min));
+  }
+
+  // Game cells share one scale per table, from 0 up to the best single game.
+  function cell(value, played, gameMax) {
     if (!played) return "<td class='num g-blank'></td>";
-    if (value > 0) return "<td class='num g-score'>" + value + "</td>";
+    if (value > 0) {
+      var t = gameMax > 0 ? value / gameMax : 1;
+      return "<td class='num g-score'" + shadeStyle(t) + ">" + value + "</td>";
+    }
     return "<td class='num g-zero'>0</td>";
   }
 
@@ -260,11 +296,25 @@
       th.setAttribute("title", text);
       th.setAttribute("aria-label", text);
     });
+    var totalScale = scaleOf(players.map(function (p) { return spec.total(p); }));
+    var rateScale = scaleOf(players.map(function (p) { return spec.rate(p); }));
+    var gpScale = scaleOf(players.map(function (p) { return p.gp || 0; }));
+    var gameMax = 0;
+    players.forEach(function (p) {
+      (p[spec.seqKey] || []).forEach(function (v) {
+        var n = Number(v) || 0;
+        if (n > gameMax) gameMax = n;
+      });
+    });
     body.innerHTML = players.map(function (p) {
       var seq = p[spec.seqKey] || [];
       var games = "";
-      for (var i = 0; i < maxGames; i++) games += cell(seq[i] || 0, i < seq.length);
-      return "<tr><td class='sticky'></td><td class='num'>" + spec.total(p) + "</td><td class='num'>" + spec.rate(p) + "</td><td class='scorer-team'></td><td class='num'>" + (p.gp || 0) + "</td>" +
+      for (var i = 0; i < maxGames; i++) games += cell(seq[i] || 0, i < seq.length, gameMax);
+      return "<tr><td class='sticky'></td>" +
+        "<td class='num shade'" + shadeFor(spec.total(p), totalScale) + ">" + spec.total(p) + "</td>" +
+        "<td class='num shade'" + shadeFor(spec.rate(p), rateScale) + ">" + spec.rate(p) + "</td>" +
+        "<td class='scorer-team'></td>" +
+        "<td class='num shade'" + shadeFor(p.gp || 0, gpScale) + ">" + (p.gp || 0) + "</td>" +
         games + "</tr>";
     }).join("");
     var rows = body.querySelectorAll("tr");

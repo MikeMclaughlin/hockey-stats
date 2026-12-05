@@ -7,6 +7,7 @@
     { key: "time", label: "Game time", title: "Game start time in Eastern Time. Click to sort.", sort: "timeSort" },
     { key: "team", label: "Team", title: "Team abbreviation for this row. Click to sort." },
     { key: "side", label: "Home/Away", title: "Whether this row is the home team or the away team. Click to sort." },
+    { key: "pick", label: "Pick", title: "Edge pick and its calibrated win chance, for example NSH 56.3%. Played games use the inputs saved before puck drop. Click to sort.", sort: "pickSort", num: true },
     { key: "record", label: "Record", title: "Season record saved with the matchup. Click to sort." },
     { key: "sogShare", label: "Shots-on-goal share", title: "Shots on goal for divided by shots for plus shots against. Click to sort.", num: true, digits: "pct" },
     { key: "xgfPct5v5", label: "Even-strength expected-goals share", title: "5-on-5 expected goals for divided by expected goals for plus against. Click to sort.", num: true, digits: "pct" },
@@ -55,6 +56,10 @@
   }
 
   function sortValue(row, col) {
+    if (col.sort && col.num) {
+      var sv = row[col.sort];
+      return sv == null || sv === "" || !isFinite(Number(sv)) ? null : Number(sv);
+    }
     if (col.sort) return row[col.sort] == null ? "" : row[col.sort];
     if (col.num) {
       var n = row[col.key];
@@ -156,7 +161,11 @@
         });
       })
       .then(function (body) {
-        state.rows = (body && body.rows) || [];
+        state.rows = ((body && body.rows) || []).map(function (row) {
+          var m = String(row.pick || "").match(/([0-9.]+)%$/);
+          row.pickSort = m ? Number(m[1]) : null;
+          return row;
+        });
         var games = body && body.games != null ? body.games : Math.round(state.rows.length / 2);
         $("meta").textContent = games + " games · " + state.rows.length + " rows" +
           (body && body.seasonLabel ? " · " + body.seasonLabel : "");

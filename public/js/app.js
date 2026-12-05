@@ -1,12 +1,25 @@
 (function () {
   "use strict";
 
-  var state = { data: null, sortKey: "pdo", sortDir: -1, filters: {}, tier: "all", showWhy: true, cardsExpanded: false, featured: null };
+  var state = { data: null, sortKey: "pdo", sortDir: -1, filters: {}, tier: "all", showWhy: true, cardsExpanded: false, featured: null, pills: [] };
   var B2B_KEY = "hs-b2b-filter";
   var PICK_VALUES = { all: true, "toss-up": true, lean: true, confident: true, strong: true, b2b: true };
   var WHY_KEY = "hs-show-why";
   var CARDS_KEY = "hs-cards-expanded";
   var STATS_KEY = "hs-card-stats";
+  var PILL_KEY = "hs-pill-filter";
+  // 3.1: badge pill filter. Every selected pill must be on the card (AND).
+  var PILL_FILTERS = [
+    { key: "strong", label: "Strong", title: "Games whose Edge label is Strong.", test: function (m, model) { return !!model && model.label === "Strong"; } },
+    { key: "confident", label: "Confident", title: "Games whose Edge label is Confident.", test: function (m, model) { return !!model && model.label === "Confident"; } },
+    { key: "lean", label: "Lean", title: "Games whose Edge label is Lean.", test: function (m, model) { return !!model && model.label === "Lean"; } },
+    { key: "toss-up", label: "Toss-up", title: "Games whose Edge label is Toss-up.", test: function (m, model) { return !!model && model.label === "Toss-up"; } },
+    { key: "xg5", label: "xG last 5 +5", title: "Games with an xG last 5 pill: the pick's last-five expected-goals share leads by 5 points or more.", test: function (m, model) { return hasChip(model, "xg", false); } },
+    { key: "xg10", label: "xG last 5 +10", title: "Games where the pick's last-five expected-goals share leads by 10 points or more.", test: function (m, model) { return hasChip(model, "xg", true); } },
+    { key: "margin", label: "Margin +2", title: "Games with a Margin pill: the projected score favors the pick by 2 goals or more.", test: function (m, model) { return hasChip(model, "margin", false); } },
+    { key: "rest", label: "Rested vs B2B", title: "Games with a Rested vs B2B pill: the opponent is on a back-to-back and the pick is rested.", test: function (m, model) { return hasChip(model, "rest", false); } },
+    { key: "market", label: "Disagrees with moneyline", title: "Games with the pill saying the Edge side and the moneyline favorite are different teams.", test: function (m, model) { return marketDisagrees(m, model); } }
+  ];
   var DEFAULT_FEATURED = ["sogShare", "xgfPct5v5", "cf"];
   var CARD_STATS = [
     { key: "sogShare", label: "Shots-on-goal share", short: "SOG share", kind: "sogShare", fmt: "pct", field: "sogShare", pre: "sogShare" },
@@ -190,6 +203,77 @@
       .replace(/"/g, "&quot;");
   }
 
+  function hasChip(model, key, strongOnly) {
+    if (!model || !model.chips) return false;
+    for (var i = 0; i < model.chips.length; i++) {
+      var chip = model.chips[i];
+      if (chip.key === key && (!strongOnly || chip.strong)) return true;
+    }
+    return false;
+  }
+
+  function marketDisagrees(m, model) {
+    var side = model ? model.pick : (m.edge && m.edge.winner);
+    var market = m.marketSide;
+    return !!(market && market !== "even" && side && side !== market);
+  }
+
+  function pillByKey(key) {
+    for (var i = 0; i < PILL_FILTERS.length; i++) if (PILL_FILTERS[i].key === key) return PILL_FILTERS[i];
+    return null;
+  }
+
+  function readPills() {
+    try {
+      var raw = JSON.parse(localStorage.getItem(PILL_KEY) || "[]");
+      return Array.isArray(raw) ? raw.filter(function (k) { return !!pillByKey(k); }) : [];
+    } catch (e) { return []; }
+  }
+
+  function writePills() {
+    try { localStorage.setItem(PILL_KEY, JSON.stringify(state.pills || [])); } catch (e) {}
+  }
+
+  function passesPills(m, model) {
+    var list = state.pills || [];
+    if (!list.length) return true;
+    if (model === undefined) model = modelOf(m);
+    for (var i = 0; i < list.length; i++) {
+      var pill = pillByKey(list[i]);
+      if (pill && !pill.test(m, model)) return false;
+    }
+    return true;
+  }
+
+  function renderPillBar() {
+    var bar = $("pill-filter");
+    if (!bar) return;
+    var games = (state.data && state.data.matchups) || [];
+    var models = games.map(function (m) { return modelOf(m); });
+    var on = {};
+    (state.pills || []).forEach(function (k) { on[k] = true; });
+    var buttons = PILL_FILTERS.map(function (pill) {
+      var n = 0;
+      games.forEach(function (m, i) { if (pill.test(m, models[i])) n += 1; });
+      return '<button type="button" class="pill-opt" data-pill="' + pill.key + '" aria-pressed="' + (on[pill.key] ? "true" : "false") + '"' +
+        ' title="' + esc(pill.title + " " + n + " on this slate. Pick more than one to show only games that have all of them.") + '">' +
+        esc(pill.label) + '<span class="pill-count">' + n + "</span></button>";
+    }).join("");
+    bar.innerHTML = '<span class="pill-filter-label" title="Show only games that have every selected pill.">Pills</span>' + buttons +
+      '<button type="button" class="pill-clear" title="Clear the pill filter and show every game."' + ((state.pills || []).length ? "" : " disabled") + ">Clear</button>";
+    bar.hidden = false;
+  }
+
+  function setPills(next) {
+    state.pills = next;
+    writePills();
+    renderPillBar();
+    if (state.data) {
+      renderCards(visibleRows());
+      renderTable();
+    }
+  }
+
   var SCORE_POLL_MS = 90000;
   var scoreTimer = null;
 
@@ -216,13 +300,32 @@
     return name || (t && t.abbrev) || "";
   }
 
+  // Last five games at this venue (away team on the road, home team at
+  // home), W-L-OTL. Replaces the season home and away split from 3.0.
+  function lastFiveVenue(t, venue) {
+    var entry = venue === "Away" ? (t && t.last5AwayRecord) : (t && t.last5HomeRecord);
+    if (!entry || !entry.record) return "";
+    return hyphenRecord(entry.record);
+  }
+
+  function lastFiveVenueLabel(venue) {
+    return "L5 " + (venue === "Away" ? "away" : "home");
+  }
+
+  function lastFiveVenueTitle(t, venue) {
+    var entry = venue === "Away" ? (t && t.last5AwayRecord) : (t && t.last5HomeRecord);
+    var where = venue === "Away" ? "away" : "home";
+    var name = (t && t.abbrev) || "Team";
+    if (!entry || !entry.record) return name + " has no finished regular-season " + where + " games yet.";
+    return name + " record over its last " + entry.games + " regular-season " + where + " games, wins-losses-overtime losses: " + hyphenRecord(entry.record) + ".";
+  }
+
   function recordCaption(t, venue) {
     var overall = hyphenRecord(t && t.record);
-    var splitRaw = venue === "Away" ? (t && t.roadRecord) : (t && t.homeRecord);
-    var split = hyphenRecord(splitRaw);
+    var split = lastFiveVenue(t, venue);
     var pre = t && t.preseason && t.preseason.record ? " " + preMark(true) : "";
     if (!overall && !split) return "";
-    if (split) return "(" + overall + ", " + split + " " + venue + ")" + pre;
+    if (split) return "(" + overall + ", " + lastFiveVenueLabel(venue) + " " + split + ")" + pre;
     return "(" + overall + ")" + pre;
   }
 
@@ -450,9 +553,8 @@
 
   function recordTitle(team, venue) {
     var record = hyphenRecord(team && team.record);
-    var splitRaw = venue === "Away" ? (team && team.roadRecord) : (team && team.homeRecord);
-    var split = hyphenRecord(splitRaw);
-    if (split) return venue + " " + split + (record ? ", overall " + record : "");
+    var split = lastFiveVenue(team, venue);
+    if (split) return "Last 5 " + venue.toLowerCase() + " " + split + (record ? ", overall " + record : "");
     return record || "";
   }
 
@@ -487,10 +589,9 @@
 
   function splitRecords(m) {
     function cell(team, venue) {
-      var splitRaw = venue === "Away" ? (team && team.roadRecord) : (team && team.homeRecord);
-      var split = hyphenRecord(splitRaw);
-      return '<div title="' + esc(recordTitle(team, venue)) + '">' +
-        esc(venue) + " " + esc(split || "—") + recordPre(team) +
+      var split = lastFiveVenue(team, venue);
+      return '<div title="' + esc(lastFiveVenueTitle(team, venue)) + '">' +
+        esc("Last 5 " + venue.toLowerCase()) + " " + esc(split || "—") +
         "</div>";
     }
     return '<div class="split-records">' + cell(m.away, "Away") + cell(m.home, "Home") + "</div>";
@@ -737,10 +838,35 @@
     return '<div class="stat-colhead-scroll"><table class="stat-colhead"><thead><tr>' + cells + "</tr></thead></table></div>";
   }
 
-  function statBlocks(rows, away, home) {
-    if (!rows.length) return "";
+  // 3.1: the model's win chance for each team, first entry of the card's
+  // stats table. The Edge pick side is shaded green unless it is a Toss-up.
+  function pickBlock(m, model) {
+    if (!model || model.homeProb == null || model.awayProb == null) return "";
+    var title = "Pick: the Edge model's calibrated win chance for each team (away left, home right). " +
+      "The Edge pick is " + model.pickAbbrev + " (" + model.label + "). " + HockeyEdgeModel.labelTitle(model);
+    function half(team, prob, side) {
+      var picked = model.pick === side;
+      var shade = picked && model.label !== "Toss-up" ? "above" : "";
+      var abbrev = (team && team.abbrev) || (side === "away" ? "Away" : "Home");
+      var sideTitle = abbrev + " win chance " + prob + "%" + (picked ? ". This is the Edge pick (" + model.label + ")." : ".");
+      return '<div class="stat-half pick-half ' + shade + '">' +
+        '<div class="stat-cur" title="' + esc(sideTitle) + '">' + esc(abbrev + " " + prob + "%") + "</div>" +
+        '<div class="stat-sub"><span class="pick-note">' + (picked ? esc("Edge pick · " + model.label) : "win chance") + "</span></div>" +
+        "</div>";
+    }
+    return '<div class="stat-block pick-block">' +
+      '<div class="stat-block-name" title="' + esc(title) + '">Pick<span class="lg-avg">win chance</span></div>' +
+      '<div class="stat-pair">' +
+        half(m.away, model.awayProb, "away") +
+        '<div class="stat-sep" aria-hidden="true"></div>' +
+        half(m.home, model.homeProb, "home") +
+      "</div></div>";
+  }
+
+  function statBlocks(rows, away, home, lead) {
+    if (!rows.length && !lead) return "";
     var boards = leagueBoards();
-    return statColumnHead() + '<div class="stat-blocks">' + rows.map(function (spec) {
+    return statColumnHead() + '<div class="stat-blocks">' + (lead || "") + rows.map(function (spec) {
       var board = boards[spec.field] || { byAbbrev: {}, avg: null, n: 0 };
       var left = sideFacts(spec, away, board, "Away");
       var right = sideFacts(spec, home, board, "Home");
@@ -839,7 +965,7 @@
     var root = $("cards");
     if (!matchups.length) {
       var any = state.data && state.data.matchups && state.data.matchups.length;
-      var filtered = any && state.tier && state.tier !== "all";
+      var filtered = any && ((state.tier && state.tier !== "all") || (state.pills && state.pills.length));
       var emptyText = filtered
         ? "No games match these filters."
         : "No games on the current NHL scoreboard. The board will pick up the next published slate.";
@@ -861,7 +987,7 @@
         ? '<span class="stat-kicker">Top-three stats</span><span class="backtested">Backtested</span>'
         : '<span class="stat-kicker">Selected stats</span>';
       var more = rest.length
-        ? '<details class="more-stats"' + (state.cardsExpanded ? " open" : "") + ">" +
+        ? '<details class="more-stats" data-panel="more-stats:' + esc(m.id) + '"' + (moreStatsOpen(m) ? " open" : "") + ">" +
             "<summary>More stats</summary>" +
             statBlocks(rest, m.away, m.home) +
           "</details>"
@@ -895,7 +1021,7 @@
           "</div>" +
           '<div class="card-stats">' +
             '<div class="stat-head-row">' + head + "</div>" +
-            statBlocks(featured, m.away, m.home) +
+            statBlocks(featured, m.away, m.home, pickBlock(m, model)) +
             more +
             '<p class="snapshot-note">' + esc(snapshotNote(m.away, m.home)) + "</p>" +
           "</div>" +
@@ -984,6 +1110,7 @@
       var label = model && model.label ? String(model.label).toLowerCase() : "";
       if (label !== state.tier) return false;
     }
+    if (!passesPills(m)) return false;
     if (!window.TableFilter) return true;
     var display = {};
     Object.keys(state.filters).forEach(function (key) {
@@ -1108,6 +1235,7 @@
       note.classList.add("hidden");
     }
     renderTakeList(data.matchups || []);
+    renderPillBar();
     renderCards(visibleRows());
     renderTable();
     syncSortControl();
@@ -1354,14 +1482,35 @@
     if (q.get("dir")) state.sortDir = Number(q.get("dir")) || 1;
   })();
 
+  // Expand all / Collapse all is kept in localStorage so it survives a
+  // refresh. 3.0 kept it in sessionStorage; that value is carried over once.
   function readStoredCards() {
-    try { return sessionStorage.getItem(CARDS_KEY) === "1"; }
+    try {
+      var v = localStorage.getItem(CARDS_KEY);
+      if (v == null) {
+        var old = sessionStorage.getItem(CARDS_KEY);
+        if (old === "1" || old === "0") {
+          localStorage.setItem(CARDS_KEY, old);
+          v = old;
+        }
+      }
+      return v === "1";
+    }
     catch (e) { return false; }
   }
 
   function writeStoredCards(open) {
-    try { sessionStorage.setItem(CARDS_KEY, open ? "1" : "0"); }
+    try { localStorage.setItem(CARDS_KEY, open ? "1" : "0"); }
     catch (e) {}
+  }
+
+  // A card's own saved toggle wins; otherwise Expand all / Collapse all.
+  function moreStatsOpen(m) {
+    if (window.HockeyPanels) {
+      var own = HockeyPanels.storedKey("more-stats:" + m.id);
+      if (own != null) return own;
+    }
+    return !!state.cardsExpanded;
   }
 
   function syncCardsButton() {
@@ -1425,6 +1574,7 @@
 
   function setCardsExpanded(open) {
     state.cardsExpanded = !!open;
+    if (window.HockeyPanels) HockeyPanels.clear("more-stats:");
     document.querySelectorAll("#cards details.more-stats").forEach(function (el) {
       el.open = state.cardsExpanded;
     });
@@ -1488,6 +1638,7 @@
   }
 
   function startBoard() {
+    state.pills = readPills();
     state.cardsExpanded = readStoredCards();
     readViewPrefs();
     syncCardsButton();
@@ -1520,6 +1671,22 @@
   });
 
   $("refresh").addEventListener("click", function () { load(true); });
+  var pillBar = $("pill-filter");
+  if (pillBar) pillBar.addEventListener("click", function (e) {
+    var btn = e.target && e.target.closest ? e.target.closest("button") : null;
+    if (!btn || !pillBar.contains(btn)) return;
+    if (btn.classList.contains("pill-clear")) {
+      setPills([]);
+      return;
+    }
+    var key = btn.getAttribute("data-pill");
+    if (!pillByKey(key)) return;
+    var list = (state.pills || []).slice();
+    var at = list.indexOf(key);
+    if (at === -1) list.push(key);
+    else list.splice(at, 1);
+    setPills(list);
+  });
   var cardsBtn = $("cards-toggle");
   if (cardsBtn) cardsBtn.addEventListener("click", function () { setCardsExpanded(!state.cardsExpanded); });
   var dirBtn = $("sort-dir");

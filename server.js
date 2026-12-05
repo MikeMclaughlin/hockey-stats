@@ -26,13 +26,13 @@ var xgLogMemory = Object.create(null);
 
 function productVersion() {
   try {
-    var parts = String(require("./package.json").version || "3.0").split(".");
+    var parts = String(require("./package.json").version || "3.1").split(".");
     var major = parts[0] || "2";
     var minor = parts[1] || "0";
     if (parts.length < 3 || parts[2] === "") return major + "." + minor;
     return major + "." + minor + "." + parts[2];
   } catch (e) {
-    return "3.0";
+    return "3.1";
   }
 }
 
@@ -560,22 +560,105 @@ function mpSeasonYear(seasonId) {
   return String(Math.floor(Number(seasonId) / 10000));
 }
 
-async function fetchPartnerOdds(date) {
-  var url = "https://api-web.nhle.com/v1/partner-game/US/" + (date || "now");
+// The NHL partner board only answers partner-game/US/now. The dated
+// partner-game/US/<date> form returns 404, so it is no longer called.
+var PARTNER_ODDS_URL = "https://api-web.nhle.com/v1/partner-game/US/now";
+
+async function fetchPartnerFeed() {
   try {
-    var partner = await getJson(url);
-    var name = partner.bettingPartner && partner.bettingPartner.name;
-    var map = Object.create(null);
-    (partner.games || []).forEach(function (og) {
-      var parsed = stats.parsePartnerOdds(og);
-      parsed.partner = name || null;
-      if (parsed.awayMl == null && parsed.homeMl == null && parsed.total == null) return;
-      map[String(og.gameId)] = parsed;
-    });
-    return map;
+    return await getJson(PARTNER_ODDS_URL);
   } catch (e) {
-    return Object.create(null);
+    console.error("[odds] partner feed fetch failed: " + String((e && e.message) || e));
+    return null;
   }
+}
+
+function partnerOddsMap(partner) {
+  var map = Object.create(null);
+  if (!partner) return map;
+  var name = partner.bettingPartner && partner.bettingPartner.name;
+  (partner.games || []).forEach(function (og) {
+    var parsed = stats.parsePartnerOdds(og);
+    parsed.partner = name || null;
+    if (parsed.awayMl == null && parsed.homeMl == null && parsed.total == null) return;
+    map[String(og.gameId)] = parsed;
+  });
+  return map;
+}
+
+async function fetchPartnerOdds() {
+  return partnerOddsMap(await fetchPartnerFeed());
+}
+
+/**
+ * Daily pregame odds snapshot (Vercel cron 17:00 UTC, protected by
+ * CRON_SECRET). One partner feed fetch and at most one odds-store write.
+ * snapshotOdds keeps the line updating until puck drop, locks it at the
+ * start, never saves a first line seen after the start, and skips
+ * |ML| >= 1000.
+ */
+function oddsFingerprint(row) {
+  if (!row) return "";
+  return [row.awayMl, row.homeMl, row.total, row.overPrice, row.underPrice, row.partner, !!row.locked, row.voidedReason || ""].join("|");
+}
+
+async function snapshotPregameOdds() {
+  var startedAt = new Date().toISOString();
+  var partner = await fetchPartnerFeed();
+  if (!partner) {
+    return { ok: false, error: "partner feed fetch failed", at: startedAt, games: 0, saved: 0, wrote: false };
+  }
+  var name = partner.bettingPartner && partner.bettingPartner.name;
+  var oddsStore = await loadOddsStore();
+  var nowMs = Date.now();
+  var out = { ok: true, at: startedAt, feedDate: partner.currentOddsDate || null, games: 0, saved: 0, locked: 0, skippedStarted: 0, skippedNoLine: 0, skippedImpossible: 0, wrote: false };
+  var wrote = false;
+  (partner.games || []).forEach(function (og) {
+    if (!og || og.gameId == null) return;
+    out.games += 1;
+    var parsed = stats.parsePartnerOdds(og);
+    parsed.partner = name || null;
+    var hasLine = parsed.awayMl != null || parsed.homeMl != null || parsed.total != null;
+    var id = String(og.gameId);
+    var existing = oddsStore.byId[id];
+    var row = {
+      id: og.gameId,
+      gameDate: og.startTimeUTC ? dates.etSlateDate(new Date(og.startTimeUTC)) : (partner.currentOddsDate || null),
+      startTimeUTC: og.startTimeUTC || null,
+      gameState: og.gameState || null,
+      awayAbbrev: og.awayTeam && og.awayTeam.abbrev,
+      homeAbbrev: og.homeTeam && og.homeTeam.abbrev,
+      odds: hasLine ? parsed : null
+    };
+    var started = archive.hasStarted(row, nowMs);
+    if (started && !existing) out.skippedStarted += 1;
+    else if (!hasLine && !existing) out.skippedNoLine += 1;
+    else if (!started && hasLine && (Math.abs(Number(parsed.awayMl)) >= archive.IMPOSSIBLE_ML || Math.abs(Number(parsed.homeMl)) >= archive.IMPOSSIBLE_ML)) out.skippedImpossible += 1;
+    var before = existing ? oddsFingerprint(existing) : null;
+    var result = archive.snapshotOdds(oddsStore, row, new Date(nowMs).toISOString());
+    if (result.wrote && result.row && before === oddsFingerprint(result.row) && existing) {
+      // Same line as the last snapshot: keep the stored row as it was.
+      oddsStore.byId[id] = existing;
+      out.unchanged = (out.unchanged || 0) + 1;
+      return;
+    }
+    if (result.wrote) {
+      wrote = true;
+      if (result.row && result.row.locked) out.locked += 1;
+      else if (result.row && result.row.awayMl != null) out.saved += 1;
+    }
+  });
+  if (wrote) {
+    try {
+      await store.writeJson(store.KEYS.odds, oddsStore);
+      out.wrote = true;
+    } catch (e) {
+      console.error("[odds] snapshot write failed: " + String((e && e.message) || e));
+      out.ok = false;
+      out.error = "odds store write failed: " + String((e && e.message) || e);
+    }
+  }
+  return out;
 }
 
 function publicOdds(row) {
@@ -602,21 +685,7 @@ async function applyOddsSnapshots(matchups, liveById) {
   var oddsStore = await loadOddsStore();
   var arch = await store.readJson(store.KEYS.matchupArchive, null);
   var archById = (arch && arch.byId) || {};
-  var needDates = Object.create(null);
-  (matchups || []).forEach(function (m) {
-    var id = String(m.id);
-    var started = archive.hasStarted(m, Date.now());
-    var saved = oddsStore.byId[id];
-    var live = liveById[id];
-    if (started && !archive.oddsLines(saved) && !archive.oddsLines(live)) needDates[m.gameDate] = true;
-  });
   var recovered = Object.create(null);
-  var dates = Object.keys(needDates);
-  for (var i = 0; i < dates.length; i++) {
-    if (!dates[i]) continue;
-    var fetched = await fetchPartnerOdds(dates[i]);
-    Object.keys(fetched).forEach(function (id) { recovered[id] = fetched[id]; });
-  }
   var wrote = false;
   (matchups || []).forEach(function (m) {
     var id = String(m.id);
@@ -650,14 +719,34 @@ async function applyOddsSnapshots(matchups, liveById) {
   return oddsStore;
 }
 
+/**
+ * W-L-OTL over a team's last five finished regular-season home games and
+ * last five away games before the slate day.
+ */
+function lastFiveVenueRecords(games, abbrev, day) {
+  var done = teamStats.finishedGames(games || [], abbrev, 2).filter(function (g) {
+    return !day || String(g.date || "").slice(0, 10) < String(day).slice(0, 10);
+  });
+  function rec(venue) {
+    var list = done.filter(function (g) { return g.venue === venue; }).slice(-5);
+    if (!list.length) return null;
+    var w = 0, l = 0, o = 0;
+    list.forEach(function (g) {
+      if (g.result === "W") w += 1;
+      else if (g.result === "OT") o += 1;
+      else l += 1;
+    });
+    return { record: stats.recordString(w, l, o), games: list.length };
+  }
+  return { home: rec("home"), away: rec("away") };
+}
+
 async function buildMatchups(date) {
   var day = cleanDate(date) || dates.etSlateDate(new Date());
   var score = await getJson("https://api-web.nhle.com/v1/score/" + day);
   rememberScoreboard(day, score);
   var standings = await getJson("https://api-web.nhle.com/v1/standings/now");
-  var liveOdds = await fetchPartnerOdds(null);
-  var datedOdds = await fetchPartnerOdds(day);
-  Object.keys(datedOdds).forEach(function (id) { liveOdds[id] = datedOdds[id]; });
+  var liveOdds = await fetchPartnerOdds();
   var seasonId = seasonIdFromScore(score);
   var resolved = await resolveStatsSeason(seasonId, standings);
   var statsSeason = resolved.statsSeason;
@@ -801,6 +890,9 @@ async function buildMatchups(date) {
       preseasonFill: fill
     });
     p.score = teamObj.score;
+    var venue5 = lastFiveVenueRecords(schedMap[ab] || [], ab, day);
+    p.last5HomeRecord = venue5.home;
+    p.last5AwayRecord = venue5.away;
     return p;
   }
 
@@ -1567,7 +1659,7 @@ async function gradeEstimates() {
   return graded;
 }
 
-var CRON_SCHEDULES = ["0 4 * * *"];
+var CRON_SCHEDULES = ["0 4 * * *", "0 17 * * *"];
 var CRON_AUTH_HINT = "Set CRON_SECRET on the Vercel project and send Authorization: Bearer <CRON_SECRET>. Vercel Cron adds that header automatically.";
 
 function cronSecret() {
@@ -3346,6 +3438,7 @@ function detectRoute(req, url) {
   if (!fromApi) return p;
   if (blob.indexOf("/api/scorers") !== -1 || blob.indexOf("api/scorers") !== -1) return "/api/scorers";
   if (blob.indexOf("/api/scores") !== -1 || blob.indexOf("api/scores") !== -1) return "/api/scores";
+  if (blob.indexOf("odds-snapshot") !== -1) return "/api/odds-snapshot";
   if (blob.indexOf("cron") !== -1) return "/api/cron";
   if (blob.indexOf("repair") !== -1) return "/api/repair";
   if (blob.indexOf("grade") !== -1) return "/api/estimates/grade";
@@ -3724,6 +3817,19 @@ function handleApi(req, res, url) {
     loadEstimatesView.then(function (body) { sendJson(res, 200, body); });
     return true;
   }
+  if (pathname === "/api/odds-snapshot" && (req.method === "POST" || req.method === "GET")) {
+    if (!cronAuthorized(req)) {
+      sendJson(res, 401, { ok: false, error: "unauthorized", hint: CRON_AUTH_HINT });
+      return true;
+    }
+    snapshotPregameOdds()
+      .then(function (body) { sendJson(res, body.ok ? 200 : 502, body); })
+      .catch(function (err) {
+        console.error("[odds] snapshot failed: " + String((err && err.message) || err));
+        sendJson(res, 502, { ok: false, error: String(err.message || err) });
+      });
+    return true;
+  }
   if (pathname === "/api/repair" && (req.method === "POST" || req.method === "GET")) {
     if (!cronAuthorized(req)) {
       sendJson(res, 401, { ok: false, error: "unauthorized" });
@@ -3885,6 +3991,7 @@ function downloadRow(team, side, shared) {
     edgePick: shared.edgePick,
     edgeLabel: shared.edgeLabel,
     winChance: shared.winChance,
+    pick: shared.pick,
     why: shared.why,
     notes: shared.notes,
     odds: shared.odds,
@@ -3957,6 +4064,16 @@ async function downloadPayload() {
     var edgePick = pickSide === "away" ? awayAbbrev : pickSide === "home" ? homeAbbrev : storedPick;
     var why = stats.explainEdge(edge, away, home, pickSide || undefined);
     var winPct = model && model.pickPct != null ? model.pickPct : null;
+    // 3.1 Pick column: played games use the stored pregame inputs on the
+    // backtest row (fromBacktestRow); upcoming games use the matchup model.
+    var pickModel = null;
+    if (btRow && btRow.homeXgf5 != null && btRow.awayXgf5 != null) {
+      try { pickModel = edgeModel.fromBacktestRow(btRow); } catch (e) { pickModel = null; }
+    }
+    if (!pickModel) pickModel = model;
+    var pickText = pickModel && pickModel.pickAbbrev && pickModel.pickPct != null
+      ? pickModel.pickAbbrev + " " + pickModel.pickPct + "%"
+      : "";
     var resultToss = model ? model.label === "Toss-up" : toss;
     var resultPick = model ? edgePick : storedPick;
     var shared = {
@@ -3971,6 +4088,7 @@ async function downloadPayload() {
       edgePick: edgePick,
       edgeLabel: model ? model.label : "",
       winChance: winPct == null ? "" : edgePick + " " + winPct + "%",
+      pick: pickText,
       why: why,
       notes: (btRow && btRow.notes) || "",
       odds: oddsText(odds, awayAbbrev, homeAbbrev),
@@ -4024,6 +4142,7 @@ function routeKey(pathname) {
   if (p === "/teams" || p === "/api/teams") return "/api/teams";
   if (p === "/api/estimates/grade") return "/api/estimates/grade";
   if (p === "/api/repair") return "/api/repair";
+  if (p === "/api/odds-snapshot") return "/api/odds-snapshot";
   if (p === "/api/download") return "/api/download";
   if (p === "/estimates" || p === "/api/estimates") return "/api/estimates";
   return p;

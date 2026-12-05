@@ -960,6 +960,15 @@ button.user-menu-btn:focus-visible {
   background: #e5f4ea;
   font-weight: 700;
 }
+/* 3.1: graded shade boxes (inline hsl from scorers-app.js), higher = darker */
+#scorers td.shade,
+#points-table td.shade,
+#scorers td.g-score,
+#points-table td.g-score {
+  border: 1px solid #fff;
+  border-radius: 4px;
+  font-variant-numeric: tabular-nums;
+}
 #scorers td.g-zero,
 #points-table td.g-zero {
   color: var(--muted);
@@ -2329,4 +2338,83 @@ body[data-page="teams"] .table-wrap.scroll-port {
   body[data-page="matchups"] .meta-line {
     line-height: 1.35;
   }
+}
+
+/* 3.1: Pick entry in the card stats table */
+.pick-block .stat-pair {
+  min-height: 56px;
+}
+.pick-block .stat-cur,
+body[data-page="matchups"] .pick-block .stat-cur {
+  font-size: 20px;
+  white-space: nowrap;
+}
+.pick-note {
+  font-size: 13px;
+  font-weight: 650;
+  color: #4b5b72;
+  white-space: nowrap;
+}
+.pick-half.above .pick-note {
+  color: #14632d;
+}
+
+/* 3.1: badge pill filter above the matchup cards */
+.pill-filter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+}
+.pill-filter-label {
+  flex: 0 0 auto;
+  font-size: 13px;
+  font-weight: 700;
+  color: #4b5b72;
+}
+.pill-filter .pill-opt {
+  flex: 0 0 auto;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid #c9d4e2;
+  background: #f5f8fc;
+  color: #10203a;
+  font-size: 13px;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.pill-filter .pill-opt .pill-count {
+  margin-left: 4px;
+  font-weight: 500;
+  color: #6a7a90;
+}
+.pill-filter .pill-opt[aria-pressed="true"] {
+  background: #0f6b3a;
+  border-color: #0f6b3a;
+  color: #fff;
+}
+.pill-filter .pill-opt[aria-pressed="true"] .pill-count {
+  color: #d7f0dd;
+}
+.pill-filter .pill-clear {
+  flex: 0 0 auto;
+  min-height: 32px;
+  padding: 4px 10px;
+  font-size: 13px;
+}
+.pill-filter .pill-clear[disabled] {
+  opacity: 0.5;
+  cursor: default;
+}
+.pill-filter[hidden] {
+  display: none;
 }
