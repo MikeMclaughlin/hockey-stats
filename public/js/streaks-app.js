@@ -76,7 +76,12 @@
     return "<div class='streak-chart'>" + parts.join("") + "<div class='streak-range'>" + range + "</div></div>";
   }
 
-  function tableHtml(block) {
+  function panelOpen(key) {
+    var saved = window.HockeyPanels ? HockeyPanels.storedKey("streak-" + key) : null;
+    return saved == null ? true : saved;
+  }
+
+  function tableHtml(block, key) {
     var rows = block.rows || [];
     var body = rows.length
       ? rows.map(function (r) {
@@ -94,7 +99,7 @@
         }).join("")
       : "<tr><td colspan='9' class='empty'>" + (block.emptyHint || "No players meet this streak.") + "</td></tr>";
     return (
-      "<details class='panel' open>" +
+      "<details class='panel' data-panel='streak-" + key + "'" + (panelOpen(key) ? " open" : "") + ">" +
         "<summary>" + block.label + " <span class='muted'>min " + block.min +
         " × " + block.length + " games · " + rows.length + " players</span></summary>" +
         "<div class='table-wrap'>" +
@@ -116,7 +121,7 @@
     var html = order.map(function (k) {
       if (!data.tables || !data.tables[k]) return "";
       data.tables[k].emptyHint = hint;
-      return tableHtml(data.tables[k]);
+      return tableHtml(data.tables[k], k);
     }).join("");
     var any = order.some(function (k) {
       return data.tables && data.tables[k] && data.tables[k].rows && data.tables[k].rows.length;
