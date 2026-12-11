@@ -26,13 +26,13 @@ var xgLogMemory = Object.create(null);
 
 function productVersion() {
   try {
-    var parts = String(require("./package.json").version || "3.1").split(".");
+    var parts = String(require("./package.json").version || "3.2").split(".");
     var major = parts[0] || "2";
     var minor = parts[1] || "0";
     if (parts.length < 3 || parts[2] === "") return major + "." + minor;
     return major + "." + minor + "." + parts[2];
   } catch (e) {
-    return "3.1";
+    return "3.2";
   }
 }
 
@@ -2931,17 +2931,50 @@ function skaterRowKey(gameRows, row) {
   return String(row.playerId) + ":" + String(row.gameId);
 }
 
-async function fetchAllSkaterRows(gameRows) {
-  var rows = [];
-  var seen = Object.create(null);
+// The NHL stats REST API never returns more than 10,000 rows for one query:
+// "total" is reported as 10000 and every page at or past start=10000 is empty.
+// The 2026-27 game log passed that size in late November, which cut the logs
+// short and (correctly) failed the totals guard. Game rows are therefore read
+// in gameDate windows, split in half whenever a window reports the cap.
+var STATS_ROW_CAP = 10000;
+
+function statsRestWindowUrl(gameRows, start, limit, fromDate, toDate) {
+  var url = statsRestUrl(gameRows, start, limit);
+  if (!fromDate) return url;
+  var exp = "seasonId=" + LIVE_STATS_SEASON + " and gameTypeId=2" +
+    " and gameDate>=\"" + fromDate + "\" and gameDate<=\"" + toDate + "\"";
+  return url.replace(/&cayenneExp=.*$/, "&cayenneExp=" + encodeURIComponent(exp));
+}
+
+function dayAdd(day, n) {
+  var d = new Date(day + "T00:00:00Z");
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+
+function dayDiff(a, b) {
+  return Math.round((Date.parse(b + "T00:00:00Z") - Date.parse(a + "T00:00:00Z")) / 86400000);
+}
+
+async function fetchSkaterWindow(gameRows, fromDate, toDate, rows, seen) {
   var start = 0;
   var total = 1;
   var limit = 500;
-  while (start < total && start < 20000) {
-    var body = await getJson(statsRestUrl(gameRows, start, limit));
+  var fetched = 0;
+  while (start < total && start < STATS_ROW_CAP) {
+    var body = await getJson(statsRestWindowUrl(gameRows, start, limit, fromDate, toDate));
     var data = (body && body.data) || [];
     var reported = Number(body && body.total);
     total = isFinite(reported) ? reported : start + data.length;
+    if (fromDate && start === 0 && total >= STATS_ROW_CAP) {
+      // Capped: the real size is unknown. Split the window instead of reading it.
+      var span = dayDiff(fromDate, toDate);
+      if (span < 1) throw new Error("NHL stats window " + fromDate + " is over the " + STATS_ROW_CAP + " row cap");
+      var mid = dayAdd(fromDate, Math.floor(span / 2));
+      await fetchSkaterWindow(gameRows, fromDate, mid, rows, seen);
+      await fetchSkaterWindow(gameRows, dayAdd(mid, 1), toDate, rows, seen);
+      return;
+    }
     data.forEach(function (row) {
       var key = skaterRowKey(gameRows, row);
       if (!key || seen[key]) return;
@@ -2950,7 +2983,23 @@ async function fetchAllSkaterRows(gameRows) {
     });
     if (!data.length) break;
     start += data.length;
+    fetched += data.length;
   }
+  // Completeness guard: a window must be read in full, never silently cut off.
+  if (fromDate && fetched !== total) {
+    throw new Error("NHL stats window " + fromDate + ".." + toDate + " read " + fetched + " of " + total + " rows");
+  }
+}
+
+async function fetchAllSkaterRows(gameRows) {
+  var rows = [];
+  var seen = Object.create(null);
+  if (gameRows) {
+    var firstYear = Math.floor(LIVE_STATS_SEASON / 10000);
+    await fetchSkaterWindow(true, firstYear + "-08-01", (firstYear + 1) + "-08-31", rows, seen);
+    return rows;
+  }
+  await fetchSkaterWindow(false, null, null, rows, seen);
   return rows;
 }
 
@@ -3990,7 +4039,6 @@ function downloadRow(team, side, shared) {
     actualScore: shared.actualScore,
     edgePick: shared.edgePick,
     edgeLabel: shared.edgeLabel,
-    winChance: shared.winChance,
     pick: shared.pick,
     why: shared.why,
     notes: shared.notes,
@@ -4063,7 +4111,6 @@ async function downloadPayload() {
     var pickSide = model && (model.pick === "away" || model.pick === "home") ? model.pick : storedSide;
     var edgePick = pickSide === "away" ? awayAbbrev : pickSide === "home" ? homeAbbrev : storedPick;
     var why = stats.explainEdge(edge, away, home, pickSide || undefined);
-    var winPct = model && model.pickPct != null ? model.pickPct : null;
     // 3.1 Pick column: played games use the stored pregame inputs on the
     // backtest row (fromBacktestRow); upcoming games use the matchup model.
     var pickModel = null;
@@ -4087,7 +4134,6 @@ async function downloadPayload() {
       actualScore: scorePair(awayAbbrev, homeAbbrev, actAway, actHome),
       edgePick: edgePick,
       edgeLabel: model ? model.label : "",
-      winChance: winPct == null ? "" : edgePick + " " + winPct + "%",
       pick: pickText,
       why: why,
       notes: (btRow && btRow.notes) || "",
