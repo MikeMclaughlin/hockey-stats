@@ -1,3 +1,4 @@
 /node_modules
 /data/user-prefs/
 /data/team-trends.json
+.env.local
