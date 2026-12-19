@@ -26,13 +26,13 @@ var xgLogMemory = Object.create(null);
 
 function productVersion() {
   try {
-    var parts = String(require("./package.json").version || "3.2").split(".");
+    var parts = String(require("./package.json").version || "3.3").split(".");
     var major = parts[0] || "2";
     var minor = parts[1] || "0";
     if (parts.length < 3 || parts[2] === "") return major + "." + minor;
     return major + "." + minor + "." + parts[2];
   } catch (e) {
-    return "3.2";
+    return "3.3";
   }
 }
 
@@ -741,6 +741,85 @@ function lastFiveVenueRecords(games, abbrev, day) {
   return { home: rec("home"), away: rec("away") };
 }
 
+// Dec 2026: the NHL stats REST API (api.nhle.com/stats/rest) only accepts a
+// strict request shape. The season must be a range in this order
+// (gameTypeId=2 and seasonId<=S and seasonId>=S), limit must be 100 or less,
+// a sort is required (teamId for team reports, playerId for skaters),
+// single-team filters must use franchiseId=, points filters belong in
+// factCayenneExp, and gameDate range filters are rejected.
+var STATS_REST_BASE = "https://api.nhle.com/stats/rest/en/";
+var STATS_REST_LIMIT = 100;
+var STATS_REST_CONCURRENCY = 6;
+
+function statsSeasonExp(season) {
+  var s = String(season);
+  return "gameTypeId=2 and seasonId<=" + s + " and seasonId>=" + s;
+}
+
+function statsSortParam(props) {
+  return encodeURIComponent(JSON.stringify(props.map(function (p) {
+    return { property: p, direction: "ASC" };
+  })));
+}
+
+function teamSummaryUrl(season) {
+  return STATS_REST_BASE + "team/summary?isAggregate=false&isGame=false&start=0&limit=" + STATS_REST_LIMIT +
+    "&sort=" + statsSortParam(["teamId"]) +
+    "&cayenneExp=" + encodeURIComponent(statsSeasonExp(season));
+}
+
+// teamId -> franchiseId for the 32 current NHL teams (UTA is team 68).
+var FRANCHISE_FALLBACK = {
+  1: 23, 2: 22, 3: 10, 4: 16, 5: 17, 6: 6, 7: 19, 8: 1, 9: 30, 10: 5,
+  12: 26, 13: 33, 14: 31, 15: 24, 16: 11, 17: 12, 18: 34, 19: 18, 20: 21,
+  21: 27, 22: 25, 23: 20, 24: 32, 25: 15, 26: 14, 28: 29, 29: 36, 30: 37,
+  52: 35, 54: 38, 55: 39, 59: 40, 68: 40
+};
+var franchiseMapPromise = null;
+
+function loadFranchiseMap() {
+  if (franchiseMapPromise) return franchiseMapPromise;
+  franchiseMapPromise = getJson(STATS_REST_BASE + "team").then(function (body) {
+    var map = Object.assign({}, FRANCHISE_FALLBACK);
+    ((body && body.data) || []).forEach(function (t) {
+      if (t && t.id != null && t.franchiseId != null) map[String(t.id)] = Number(t.franchiseId);
+    });
+    return map;
+  }).catch(function () {
+    franchiseMapPromise = null;
+    return Object.assign({}, FRANCHISE_FALLBACK);
+  });
+  return franchiseMapPromise;
+}
+
+async function franchiseIdForTeam(teamId) {
+  var map = await loadFranchiseMap();
+  var f = map[String(teamId)];
+  if (f == null) f = FRANCHISE_FALLBACK[String(teamId)];
+  if (f == null) throw new Error("No franchiseId for team " + teamId);
+  return Number(f);
+}
+
+function sleepMs(ms) {
+  return new Promise(function (resolve) { setTimeout(resolve, ms); });
+}
+
+// getJson already retries HTTP 429. Also retry transient 5xx and network errors.
+async function getStatsJson(url) {
+  var attempt = 0;
+  for (;;) {
+    attempt++;
+    try {
+      return await getJson(url);
+    } catch (e) {
+      var msg = String((e && e.message) || e);
+      var transient = /HTTP 5\d\d/.test(msg) || /ECONN|ETIMEDOUT|EAI_AGAIN|socket hang up/i.test(msg);
+      if (!transient || attempt >= 4) throw e;
+      await sleepMs(500 * attempt * attempt);
+    }
+  }
+}
+
 async function buildMatchups(date) {
   var day = cleanDate(date) || dates.etSlateDate(new Date());
   var score = await getJson("https://api-web.nhle.com/v1/score/" + day);
@@ -750,10 +829,7 @@ async function buildMatchups(date) {
   var seasonId = seasonIdFromScore(score);
   var resolved = await resolveStatsSeason(seasonId, standings);
   var statsSeason = resolved.statsSeason;
-  var summaryUrl =
-    "https://api.nhle.com/stats/rest/en/team/summary?cayenneExp=seasonId=" +
-    statsSeason + "%20and%20gameTypeId=2";
-  var summary = await getJson(summaryUrl);
+  var summary = await getStatsJson(teamSummaryUrl(statsSeason));
 
   var mp = {};
   try {
@@ -2097,15 +2173,15 @@ function scheduleFinal(g, abbrev) {
 }
 
 async function fetchTeamShotLog(teamId, season) {
+  var franchiseId = await franchiseIdForTeam(teamId);
   var rows = [];
   var start = 0;
   var total = null;
   while (total == null || start < total) {
-    var exp = encodeURIComponent("teamId=" + teamId + " and gameTypeId=2 and seasonId=" + season);
-    var sort = encodeURIComponent("[{\"property\":\"gameDate\",\"direction\":\"ASC\"}]");
-    var url = "https://api.nhle.com/stats/rest/en/team/summary?isAggregate=false&isGame=true&limit=100&start=" +
-      start + "&sort=" + sort + "&cayenneExp=" + exp;
-    var data = await getJson(url);
+    var exp = encodeURIComponent("franchiseId=" + franchiseId + " and " + statsSeasonExp(season));
+    var url = STATS_REST_BASE + "team/summary?isAggregate=false&isGame=true&limit=" + STATS_REST_LIMIT + "&start=" +
+      start + "&sort=" + statsSortParam(["teamId"]) + "&cayenneExp=" + exp;
+    var data = await getStatsJson(url);
     var batch = (data && data.data) || [];
     total = Number(data && data.total);
     if (!isFinite(total)) total = rows.length + batch.length;
@@ -2711,10 +2787,7 @@ async function buildTeamStats() {
   var seasonId = seasonIdFromScore(score);
   var resolved = await resolveStatsSeason(seasonId, standings);
   var statsSeason = resolved.statsSeason;
-  var summary = await getJson(
-    "https://api.nhle.com/stats/rest/en/team/summary?cayenneExp=seasonId=" +
-      statsSeason + "%20and%20gameTypeId=2"
-  );
+  var summary = await getStatsJson(teamSummaryUrl(statsSeason));
   var standMap = indexStandings(standings);
   var sumMap = indexSummary(summary);
   var types = resolved.locked ? [2] : [1, 2];
@@ -2910,18 +2983,19 @@ function teamAbbrevOf(value) {
   return text.split(",")[0].trim();
 }
 
-function statsRestUrl(gameRows, start, limit) {
-  var exp = "seasonId=" + LIVE_STATS_SEASON + " and gameTypeId=2";
-  if (!gameRows) exp += " and points>=1";
+function statsRestUrl(gameRows, start, franchiseId) {
+  var exp = gameRows
+    ? "franchiseId=" + franchiseId + " and " + statsSeasonExp(LIVE_STATS_SEASON)
+    : statsSeasonExp(LIVE_STATS_SEASON);
   // goals alone is not unique, so offset pages skip and repeat rows.
-  var sort = gameRows
-    ? "[{\"property\":\"gameId\",\"direction\":\"ASC\"},{\"property\":\"playerId\",\"direction\":\"ASC\"}]"
-    : "[{\"property\":\"playerId\",\"direction\":\"ASC\"}]";
-  return "https://api.nhle.com/stats/rest/en/skater/summary?isAggregate=false&isGame=" +
+  var sort = gameRows ? statsSortParam(["gameId", "playerId"]) : statsSortParam(["playerId"]);
+  var url = STATS_REST_BASE + "skater/summary?isAggregate=false&isGame=" +
     (gameRows ? "true" : "false") +
-    "&start=" + start + "&limit=" + limit +
-    "&sort=" + encodeURIComponent(sort) +
+    "&start=" + start + "&limit=" + STATS_REST_LIMIT +
+    "&sort=" + sort +
     "&cayenneExp=" + encodeURIComponent(exp);
+  if (!gameRows) url += "&factCayenneExp=" + encodeURIComponent("points>=1");
+  return url;
 }
 
 function skaterRowKey(gameRows, row) {
@@ -2931,75 +3005,53 @@ function skaterRowKey(gameRows, row) {
   return String(row.playerId) + ":" + String(row.gameId);
 }
 
-// The NHL stats REST API never returns more than 10,000 rows for one query:
-// "total" is reported as 10000 and every page at or past start=10000 is empty.
-// The 2026-27 game log passed that size in late November, which cut the logs
-// short and (correctly) failed the totals guard. Game rows are therefore read
-// in gameDate windows, split in half whenever a window reports the cap.
-var STATS_ROW_CAP = 10000;
-
-function statsRestWindowUrl(gameRows, start, limit, fromDate, toDate) {
-  var url = statsRestUrl(gameRows, start, limit);
-  if (!fromDate) return url;
-  var exp = "seasonId=" + LIVE_STATS_SEASON + " and gameTypeId=2" +
-    " and gameDate>=\"" + fromDate + "\" and gameDate<=\"" + toDate + "\"";
-  return url.replace(/&cayenneExp=.*$/, "&cayenneExp=" + encodeURIComponent(exp));
-}
-
-function dayAdd(day, n) {
-  var d = new Date(day + "T00:00:00Z");
-  d.setUTCDate(d.getUTCDate() + n);
-  return d.toISOString().slice(0, 10);
-}
-
-function dayDiff(a, b) {
-  return Math.round((Date.parse(b + "T00:00:00Z") - Date.parse(a + "T00:00:00Z")) / 86400000);
-}
-
-async function fetchSkaterWindow(gameRows, fromDate, toDate, rows, seen) {
+// Reads every page of one stats/rest query (limit 100). Completeness guard:
+// the query must be read in full, never silently cut off.
+async function fetchSkaterPages(gameRows, franchiseId, rows, seen) {
   var start = 0;
-  var total = 1;
-  var limit = 500;
+  var total = null;
   var fetched = 0;
-  while (start < total && start < STATS_ROW_CAP) {
-    var body = await getJson(statsRestWindowUrl(gameRows, start, limit, fromDate, toDate));
+  var label = gameRows ? "franchise " + franchiseId + " game log" : "season totals";
+  while (total == null || start < total) {
+    var body = await getStatsJson(statsRestUrl(gameRows, start, franchiseId));
     var data = (body && body.data) || [];
     var reported = Number(body && body.total);
-    total = isFinite(reported) ? reported : start + data.length;
-    if (fromDate && start === 0 && total >= STATS_ROW_CAP) {
-      // Capped: the real size is unknown. Split the window instead of reading it.
-      var span = dayDiff(fromDate, toDate);
-      if (span < 1) throw new Error("NHL stats window " + fromDate + " is over the " + STATS_ROW_CAP + " row cap");
-      var mid = dayAdd(fromDate, Math.floor(span / 2));
-      await fetchSkaterWindow(gameRows, fromDate, mid, rows, seen);
-      await fetchSkaterWindow(gameRows, dayAdd(mid, 1), toDate, rows, seen);
-      return;
-    }
+    if (total == null) total = isFinite(reported) ? reported : data.length;
     data.forEach(function (row) {
       var key = skaterRowKey(gameRows, row);
       if (!key || seen[key]) return;
       seen[key] = true;
       rows.push(row);
     });
+    fetched += data.length;
     if (!data.length) break;
     start += data.length;
-    fetched += data.length;
   }
-  // Completeness guard: a window must be read in full, never silently cut off.
-  if (fromDate && fetched !== total) {
-    throw new Error("NHL stats window " + fromDate + ".." + toDate + " read " + fetched + " of " + total + " rows");
+  if (fetched !== total) {
+    throw new Error("NHL stats " + label + " read " + fetched + " of " + total + " rows");
   }
+  return fetched;
 }
 
 async function fetchAllSkaterRows(gameRows) {
   var rows = [];
   var seen = Object.create(null);
-  if (gameRows) {
-    var firstYear = Math.floor(LIVE_STATS_SEASON / 10000);
-    await fetchSkaterWindow(true, firstYear + "-08-01", (firstYear + 1) + "-08-31", rows, seen);
+  if (!gameRows) {
+    await fetchSkaterPages(false, null, rows, seen);
     return rows;
   }
-  await fetchSkaterWindow(false, null, null, rows, seen);
+  // gameDate windows are rejected now, so the game log is read one franchise
+  // at a time across the 32 current NHL teams.
+  var franchises = [];
+  for (var i = 0; i < stats.TEAMS.length; i++) {
+    var f = await franchiseIdForTeam(stats.TEAMS[i].id);
+    if (franchises.indexOf(f) === -1) franchises.push(f);
+  }
+  var errors = [];
+  await mapPool(franchises, STATS_REST_CONCURRENCY, function (f) {
+    return fetchSkaterPages(true, f, rows, seen).catch(function (e) { errors.push(e); });
+  });
+  if (errors.length) throw errors[0];
   return rows;
 }
 
